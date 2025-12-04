@@ -1,0 +1,400 @@
+/*
+Unity Asymmetrical Horror Starter
+Files included below (copy each into its own .cs file inside Assets/Scripts):
+
+- README (this header)
+- GameManager.cs
+- SurvivorController.cs
+- KillerController.cs
+- Generator.cs
+- Hook.cs
+- SimpleAIKiller.cs
+- UIManager.cs
+
+About this starter:
+- Unity version: 2020.3 LTS or newer recommended.
+- This is a local, single-scene prototype without networking. It demonstrates core mechanics: survivor movement/interact, killer movement/chase, generators as objectives, hooking mechanic, simple AI killer for testing.
+- To extend: add networking (Mirror/Netcode/Photon), animations, sound, polish, more mechanics (vaulting, lockers, windows, perks, items), and dedicated UI.
+
+Instructions:
+1. Create a new 3D project in Unity.
+2. Create folders: Assets/Scripts, Assets/Prefabs, Assets/Scenes.
+3. Create an empty scene, add a ground plane, walls, and simple player/collider objects.
+4. Create two prefabs: Survivor (capsule with SurvivorController), Killer (capsule with KillerController or SimpleAIKiller for AI testing), Generator (empty object with Generator script), Hook (empty with Hook script).
+5. Attach scripts below to their respective prefabs. Tweak inspector fields as needed.
+6. Press Play to test local prototype.
+
+Note: This code is intentionally simple and readable. It omits animation and advanced features for clarity.
+*/
+
+// ===== GameManager.cs =====
+using UnityEngine;
+using System.Collections.Generic;
+
+public class GameManager : MonoBehaviour
+{
+    public static GameManager Instance;
+
+    public List<Generator> generators = new List<Generator>();
+    public int generatorsToFix = 3; // how many generators required to win
+
+    private int _fixedGenerators = 0;
+
+    private void Awake()
+    {
+        if (Instance == null) Instance = this;
+        else Destroy(gameObject);
+    }
+
+    public void RegisterGenerator(Generator g)
+    {
+        if (!generators.Contains(g)) generators.Add(g);
+    }
+
+    public void GeneratorFixed()
+    {
+        _fixedGenerators++;
+        UIManager.Instance.SetGenerators(_fixedGenerators, generatorsToFix);
+        if (_fixedGenerators >= generatorsToFix)
+        {
+            WinSurvivors();
+        }
+    }
+
+    void WinSurvivors()
+    {
+        Debug.Log("Survivors win! All required generators fixed.");
+        UIManager.Instance.ShowMessage("Survivors Win!");
+        // freeze gameplay or show end screen
+        Time.timeScale = 0f;
+    }
+
+    public void SurvivorHooked(SurvivorController s)
+    {
+        Debug.Log(s.name + " hooked.");
+        UIManager.Instance.ShowMessage(s.name + " was hooked");
+        // handle deaths/win conditions here
+    }
+}
+
+// ===== SurvivorController.cs =====
+using UnityEngine;
+
+[RequireComponent(typeof(CharacterController))]
+public class SurvivorController : MonoBehaviour
+{
+    public float moveSpeed = 4f;
+    public float runMultiplier = 1.8f;
+    public float rotationSpeed = 10f;
+
+    CharacterController cc;
+    Camera cam;
+
+    public bool isHooked = false;
+
+    void Start()
+    {
+        cc = GetComponent<CharacterController>();
+        cam = Camera.main;
+    }
+
+    void Update()
+    {
+        if (isHooked) return;
+
+        Vector3 input = new Vector3(Input.GetAxis("Horizontal"), 0, Input.GetAxis("Vertical"));
+        bool running = Input.GetKey(KeyCode.LeftShift);
+        Vector3 move = input;
+        if (cam != null)
+        {
+            Vector3 forward = cam.transform.forward; forward.y = 0; forward.Normalize();
+            Vector3 right = cam.transform.right; right.y = 0; right.Normalize();
+            move = forward * input.z + right * input.x;
+        }
+
+        float speed = moveSpeed * (running ? runMultiplier : 1f);
+        cc.SimpleMove(move.normalized * speed);
+
+        // rotate towards movement
+        if (move.sqrMagnitude > 0.01f)
+        {
+            Quaternion target = Quaternion.LookRotation(move);
+            transform.rotation = Quaternion.Slerp(transform.rotation, target, Time.deltaTime * rotationSpeed);
+        }
+
+        // Interact
+        if (Input.GetKeyDown(KeyCode.E))
+        {
+            Interact();
+        }
+    }
+
+    void Interact()
+    {
+        RaycastHit hit;
+        Vector3 origin = transform.position + Vector3.up * 1f;
+        if (Physics.Raycast(origin, transform.forward, out hit, 2f))
+        {
+            Generator g = hit.collider.GetComponent<Generator>();
+            if (g != null && !g.IsFixed)
+            {
+                g.StartFixing(this);
+            }
+
+            Hook hook = hit.collider.GetComponent<Hook>();
+            if (hook != null)
+            {
+                // if survivor at hook and other survivor is on hook, maybe unhook
+                Debug.Log("Touched a hook");
+            }
+        }
+    }
+
+    public void OnHooked()
+    {
+        isHooked = true;
+        // disable movement and play animation
+        Debug.Log(name + " is hooked");
+        GameManager.Instance.SurvivorHooked(this);
+    }
+}
+
+// ===== KillerController.cs =====
+using UnityEngine;
+
+[RequireComponent(typeof(CharacterController))]
+public class KillerController : MonoBehaviour
+{
+    public float moveSpeed = 5f;
+    public float rotationSpeed = 12f;
+    CharacterController cc;
+
+    void Start()
+    {
+        cc = GetComponent<CharacterController>();
+    }
+
+    void Update()
+    {
+        float h = Input.GetAxis("Horizontal");
+        float v = Input.GetAxis("Vertical");
+        Vector3 dir = new Vector3(h, 0, v);
+        if (dir.sqrMagnitude > 0.01f)
+        {
+            Vector3 move = dir.normalized * moveSpeed;
+            cc.SimpleMove(move);
+            Quaternion target = Quaternion.LookRotation(move);
+            transform.rotation = Quaternion.Slerp(transform.rotation, target, Time.deltaTime * rotationSpeed);
+        }
+
+        if (Input.GetKeyDown(KeyCode.Space)) // attack
+        {
+            Attack();
+        }
+    }
+
+    void Attack()
+    {
+        Collider[] hits = Physics.OverlapSphere(transform.position + transform.forward * 1.2f + Vector3.up * 0.5f, 1f);
+        foreach (var c in hits)
+        {
+            SurvivorController s = c.GetComponent<SurvivorController>();
+            if (s != null && !s.isHooked)
+            {
+                // down survivor (simple immediate down)
+                s.OnHooked(); // for prototype, go directly to hooked state
+                return;
+            }
+        }
+    }
+}
+
+// ===== Generator.cs =====
+using UnityEngine;
+using System.Collections;
+
+public class Generator : MonoBehaviour
+{
+    public float fixTime = 5f;
+    public bool IsFixed { get; private set; } = false;
+
+    SurvivorController fixingSurvivor = null;
+    Coroutine fixRoutine = null;
+
+    void Start()
+    {
+        GameManager.Instance.RegisterGenerator(this);
+    }
+
+    public void StartFixing(SurvivorController s)
+    {
+        if (IsFixed) return;
+        if (fixingSurvivor != null) return; // someone already fixing
+
+        fixingSurvivor = s;
+        fixRoutine = StartCoroutine(FixRoutine());
+    }
+
+    IEnumerator FixRoutine()
+    {
+        float t = 0f;
+        while (t < fixTime)
+        {
+            if (fixingSurvivor == null) yield break; // interrupted
+            t += Time.deltaTime;
+            yield return null;
+        }
+        IsFixed = true;
+        GameManager.Instance.GeneratorFixed();
+        Debug.Log(name + " fixed.");
+        // optionally disable visuals
+    }
+
+    public void InterruptFix()
+    {
+        if (fixRoutine != null)
+        {
+            StopCoroutine(fixRoutine);
+            fixRoutine = null;
+            fixingSurvivor = null;
+        }
+    }
+}
+
+// ===== Hook.cs =====
+using UnityEngine;
+
+public class Hook : MonoBehaviour
+{
+    private SurvivorController hangingSurvivor = null;
+
+    public void HangSurvivor(SurvivorController s)
+    {
+        if (hangingSurvivor != null) return;
+        hangingSurvivor = s;
+        s.transform.position = transform.position + Vector3.up * 0.5f;
+        s.transform.rotation = transform.rotation;
+        s.OnHooked();
+    }
+
+    public void Unhook()
+    {
+        if (hangingSurvivor == null) return;
+        hangingSurvivor.isHooked = false;
+        hangingSurvivor = null;
+    }
+}
+
+// ===== SimpleAIKiller.cs =====
+using UnityEngine;
+
+[RequireComponent(typeof(CharacterController))]
+public class SimpleAIKiller : MonoBehaviour
+{
+    public float moveSpeed = 4.5f;
+    public float detectionRadius = 10f;
+    public float attackRange = 1.5f;
+
+    CharacterController cc;
+    Transform target;
+
+    void Start()
+    {
+        cc = GetComponent<CharacterController>();
+    }
+
+    void Update()
+    {
+        if (target == null)
+        {
+            FindClosestSurvivor();
+        }
+        else
+        {
+            MoveToTarget();
+            float dist = Vector3.Distance(transform.position, target.position);
+            if (dist <= attackRange)
+            {
+                // perform attack
+                var s = target.GetComponent<SurvivorController>();
+                if (s != null && !s.isHooked)
+                {
+                    s.OnHooked();
+                    target = null;
+                    return;
+                }
+            }
+        }
+    }
+
+    void FindClosestSurvivor()
+    {
+        Collider[] cols = Physics.OverlapSphere(transform.position, detectionRadius);
+        float best = Mathf.Infinity;
+        Transform bestT = null;
+        foreach (var c in cols)
+        {
+            SurvivorController s = c.GetComponent<SurvivorController>();
+            if (s != null && !s.isHooked)
+            {
+                float d = Vector3.Distance(transform.position, s.transform.position);
+                if (d < best)
+                {
+                    best = d; bestT = s.transform;
+                }
+            }
+        }
+        target = bestT;
+    }
+
+    void MoveToTarget()
+    {
+        if (target == null) return;
+        Vector3 dir = (target.position - transform.position);
+        dir.y = 0;
+        if (dir.sqrMagnitude > 0.01f)
+        {
+            cc.SimpleMove(dir.normalized * moveSpeed);
+            Quaternion targetRot = Quaternion.LookRotation(dir);
+            transform.rotation = Quaternion.Slerp(transform.rotation, targetRot, Time.deltaTime * 6f);
+        }
+    }
+}
+
+// ===== UIManager.cs =====
+using UnityEngine;
+using UnityEngine.UI;
+
+public class UIManager : MonoBehaviour
+{
+    public static UIManager Instance;
+
+    public Text generatorsText;
+    public Text messageText;
+
+    void Awake()
+    {
+        if (Instance == null) Instance = this;
+        else Destroy(gameObject);
+    }
+
+    public void SetGenerators(int fixedCount, int required)
+    {
+        if (generatorsText != null) generatorsText.text = $"Generators: {fixedCount}/{required}";
+    }
+
+    public void ShowMessage(string s)
+    {
+        if (messageText == null) return;
+        StopAllCoroutines();
+        StartCoroutine(ShowRoutine(s));
+    }
+
+    System.Collections.IEnumerator ShowRoutine(string s)
+    {
+        messageText.text = s;
+        messageText.enabled = true;
+        yield return new WaitForSeconds(3f);
+        messageText.enabled = false;
+    }
+}
